@@ -212,17 +212,27 @@ COMPARATOR_SOURCE_ROOT = Path(
     "/home/ubuntu/PHASE/experiments/paper_schedule_comparator/global"
 )
 COMPARATOR_REFERENCE = "seed42-budget64-2026-09-27"
+RANDOM_COMPARATOR_REFERENCE = "seed72-budget64-2026-09-27"
 
 
-def _comparator_attempt(path: Path, method: str) -> int | None:
+def _comparator_references(method: str, *, saved: bool = False) -> tuple[str, ...]:
+    """Return the exact run references allowed for a comparator method."""
+    if method == "random":
+        return ((RANDOM_COMPARATOR_REFERENCE, COMPARATOR_REFERENCE)
+                if saved else (RANDOM_COMPARATOR_REFERENCE,))
+    return (COMPARATOR_REFERENCE,)
+
+
+def _comparator_attempt(path: Path, method: str, *, saved: bool = False) -> int | None:
     """Return one exact method attempt number; an unsuffixed run is attempt 0."""
-    match = re.fullmatch(
-        rf"{re.escape(method)}-{COMPARATOR_REFERENCE}(?:-attempt([1-9][0-9]*))?",
-        path.name,
-    )
-    if match is None:
-        return None
-    return int(match.group(1) or 0)
+    for reference in _comparator_references(method, saved=saved):
+        match = re.fullmatch(
+            rf"{re.escape(method)}-{re.escape(reference)}(?:-attempt([1-9][0-9]*))?",
+            path.name,
+        )
+        if match is not None:
+            return int(match.group(1) or 0)
+    return None
 
 
 def _require_comparator_directory(path: Path, root: Path, *, label: str) -> None:
@@ -304,7 +314,7 @@ def validate_comparator_method_source_path(method: str, source: str | Path | Non
             f"method comparator source must be an absolute path under {root}: {path}"
         ) from exc
     if (len(relative.parts) != 3 or path.parent.name != "plans"
-            or _comparator_attempt(path.parent.parent, method) is None):
+            or _comparator_attempt(path.parent.parent, method, saved=True) is None):
         raise FeedbackSourceError(f"invalid method comparator source path: {path}")
     from .feedback import _is_decoy_generation_name
     if not _is_decoy_generation_name(path.name):

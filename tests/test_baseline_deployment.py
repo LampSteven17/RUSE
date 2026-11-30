@@ -79,13 +79,15 @@ class BaselineTests(TestCase):
         return path
 
     def comparator_generation(self, root, method, *, attempt=1,
-                              timestamp="2026-11-23_1703Z"):
+                              timestamp="2026-11-23_1703Z", seed=None):
         source = self.base / f"comparator-{method}" / "not-human" / "2026-09-21_1200Z"
         if not source.is_dir():
             source = self.generation(preset=f"comparator-{method}")
         suffix = "" if attempt == 0 else f"-attempt{attempt}"
+        if seed is None:
+            seed = 72 if method == "random" else 42
         path = root / (
-            f"{method}-seed42-budget64-2026-09-27{suffix}/"
+            f"{method}-seed{seed}-budget64-2026-09-27{suffix}/"
             f"plans/{timestamp}"
         )
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,7 +149,10 @@ class BaselineTests(TestCase):
                     self.assertEqual(task["behavior_source"], expected_source)
                     self.assertEqual(
                         expected_source.relative_to(expected_root),
-                        Path(f"{method}-seed42-budget64-2026-09-27-attempt1")
+                        Path(
+                            f"{method}-seed{72 if method == 'random' else 42}"
+                            "-budget64-2026-09-27-attempt1"
+                        )
                         / "plans/2026-11-23_1703Z",
                     )
                     self.assertEqual(task["method"], method)
@@ -185,6 +190,32 @@ class BaselineTests(TestCase):
                 "ctrlfix_v12.5.1", "human", method="bayes"
             )[0]
         self.assertEqual(task["behavior_source"], newest)
+
+    def test_random_comparator_isolates_seed72_attempts_and_generations(self):
+        comparator_root = self.root / "comparator"
+        self.comparator_generation(comparator_root, "random", seed=42, attempt=99)
+        self.comparator_generation(comparator_root, "random", seed=72, attempt=2,
+                                   timestamp="2026-11-30_1703Z")
+        self.comparator_generation(comparator_root, "random", seed=72, attempt=10,
+                                   timestamp="2026-11-22_1703Z")
+        self.comparator_generation(comparator_root, "random", seed=72, attempt=10,
+                                   timestamp="2026-11-31_1703Z")
+        newest = self.comparator_generation(
+            comparator_root, "random", seed=72, attempt=10,
+            timestamp="2026-11-24_1703Z"
+        )
+        with patch.object(plan, "COMPARATOR_SOURCE_ROOT", comparator_root):
+            task = plan.build_baseline_plan(
+                "ctrlfix_v12.5.1", "human", method="random"
+            )[0]
+        self.assertEqual(task["behavior_source"], newest)
+
+    def test_random_comparator_does_not_fall_back_to_seed42(self):
+        comparator_root = self.root / "comparator"
+        self.comparator_generation(comparator_root, "random", seed=42, attempt=99)
+        with patch.object(plan, "COMPARATOR_SOURCE_ROOT", comparator_root), \
+             self.assertRaisesRegex(feedback.FeedbackSourceError, "no comparator attempts"):
+            plan.build_baseline_plan("ctrlfix_v12.5.1", "human", method="random")
 
     def test_method_comparator_does_not_fall_back_from_incomplete_newest_plan_set(self):
         comparator_root = self.root / "comparator"
@@ -244,6 +275,46 @@ class BaselineTests(TestCase):
                 self.deploy / task["config_name"] / "config.yaml"
             )
         self.assertEqual(loaded.behavior_source, str(task["behavior_source"]))
+
+    def test_saved_random_seed42_and_seed72_configs_load_offline(self):
+        comparator_root = self.root / "comparator"
+        with patch.object(plan, "COMPARATOR_SOURCE_ROOT", comparator_root):
+            paths = []
+            configs = []
+            for seed in (42, 72):
+                source = self.comparator_generation(
+                    comparator_root, "random", seed=seed, attempt=1
+                )
+                task = plan.build_baseline_plan(
+                    "ctrlfix_v12.5.1", "human", method="random"
+                )[0] if seed == 72 else {
+                    "config_name": f"archived-random-{seed}",
+                    "behavior_source": source, "method": "random",
+                    "baseline_direction": "human", "model_preset": "ctrlfix_v12.5.1",
+                    "gpu_tier": "v100",
+                    "deployments": list(feedback.canonical_decoy_feedback_deployments("v100")),
+                }
+                feedback.generate_baseline_config(task, self.deploy)
+                config_path = self.deploy / task["config_name"] / "config.yaml"
+                paths.append(config_path)
+                configs.append(DeploymentConfig.load(config_path))
+            with patch.object(
+                plan, "resolve_comparator_method_source",
+                side_effect=AssertionError("must not rediscover saved random source"),
+            ):
+                self.assertEqual(
+                    _validate_behavior_source(configs[0].behavior_source, configs[0]), []
+                )
+                self.assertEqual(
+                    _validate_behavior_source(configs[1].behavior_source, configs[1]), []
+                )
+            self.assertEqual(
+                _validate_behavior_source(configs[1].behavior_source, configs[0]),
+                ["method comparator source must match the recorded immutable source"],
+            )
+            shutil.rmtree(comparator_root)
+            loaded = [DeploymentConfig.load(path) for path in paths]
+        self.assertEqual([item.method for item in loaded], ["random", "random"])
 
     def test_method_preprovision_validation_uses_saved_source_once(self):
         comparator_root = self.root / "comparator"
