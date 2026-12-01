@@ -104,6 +104,10 @@ examples:
     p.add_argument("--method", choices=(*COMPARATOR_METHODS, "4test"),
                    action="append",
                    help="With --decoys --baseline --ctrlfix --human, deploy one fixed schedule comparator or all four with 4test")
+    p.add_argument(
+        "--phase-score-only", choices=("random", "bayes", "rl", "all"),
+        help="With --decoys --baseline --ctrlfix --human, deploy PHASE score-only controls",
+    )
     p.add_argument("--no-schedule", action="store_true",
                    help="With the human Baseline LLM comparison, run autonomously without PHASE timing")
     p.add_argument("--single-schedule", action="store_true",
@@ -310,13 +314,39 @@ def _cmd_deploy(argv: list[str]) -> int:
 
     # --- Resolve deploy type ---
     if (args.human or args.not_human or args.llm_comparison or args.no_schedule
-            or args.single_schedule or args.method) and not args.baseline:
-        parser.error("--human/--not-human/--llm-comparison/--no-schedule/--single-schedule/--method require --baseline")
+            or args.single_schedule or args.method or args.phase_score_only) and not args.baseline:
+        parser.error("--human/--not-human/--llm-comparison/--no-schedule/--single-schedule/--method/--phase-score-only require --baseline")
     if args.baseline:
         if any((args.controls, args.feedback, args.rampart, args.ghosts, args.probes,
                 args.background_services, args.probe_sup, args.canary, args.canary_sup,
-                args.source, args.target, args.config_name)):
-            parser.error("--baseline is a global Decoy fleet; cannot combine scopes, targets or sources")
+                args.target, args.config_name)):
+            parser.error("--baseline is a global Decoy fleet; cannot combine scopes, targets, or config names")
+        if args.source and not args.phase_score_only:
+            parser.error("--source is only valid with --phase-score-only for a Baseline")
+        if args.phase_score_only:
+            if args.method or (not args.decoy or not args.ctrlfix or not args.human
+                    or args.not_human or args.llm_comparison or args.no_schedule
+                    or args.single_schedule or args.gpu is not None):
+                parser.error(
+                    "--phase-score-only requires exactly --decoys --baseline --ctrlfix "
+                    "--human and cannot combine with another Baseline mode or GPU selector"
+                )
+            from .core.plan import (
+                build_phase_score_only_plan, execute_plan, show_plan_and_confirm,
+            )
+            from .core.feedback import FeedbackSourceError
+            from .core.phase_score_only import PhaseScoreOnlyError
+            try:
+                tasks = build_phase_score_only_plan(
+                    args.phase_score_only,
+                    Path(args.source) if args.source else None,
+                )
+            except (FeedbackSourceError, PhaseScoreOnlyError, OSError, ValueError) as exc:
+                output.error(f"ERROR: {exc}")
+                return 1
+            if not show_plan_and_confirm(tasks, "decoy", gpu_tier="v100"):
+                return 0
+            return execute_plan(tasks, "decoy", None, DEPLOY_DIR, gpu_tier="v100")
         if args.method:
             if len(args.method) != 1:
                 parser.error("--method may be specified exactly once")

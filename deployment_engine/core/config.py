@@ -37,6 +37,7 @@ class DeploymentConfig:
     requested_model: str | None = None
     comparison_hardware: str | None = None
     method: str | None = None
+    phase_score_only: dict | None = None
 
     @classmethod
     def load(cls, config_path: Path) -> DeploymentConfig:
@@ -108,6 +109,32 @@ class DeploymentConfig:
                 validate_comparator_method_source_path(raw["method"], raw.get("behavior_source"))
             except (FeedbackSourceError, TypeError, ValueError, OSError) as exc:
                 raise ValueError("method comparator has an invalid immutable source") from exc
+        if "phase_score_only" in raw:
+            from .feedback import canonical_decoy_feedback_deployments
+            score_only = raw["phase_score_only"]
+            if (
+                not isinstance(score_only, dict)
+                or set(score_only) != {"method", "seed", "source"}
+                or score_only.get("method") not in {"random", "bayes", "rl"}
+                or not isinstance(score_only.get("seed"), int)
+                or isinstance(score_only.get("seed"), bool)
+                or score_only["seed"] < 0
+                or not isinstance(score_only.get("source"), str)
+                or not Path(score_only["source"]).is_absolute()
+                or raw.get("method") is not None
+                or raw.get("baseline_direction") != "human"
+                or raw.get("model_preset") != "ctrlfix_v12.5.1"
+                or raw.get("type", "decoy") != "decoy"
+                or purpose != "control" or target is not None
+                or raw.get("gpu_tier") != "v100"
+                or raw.get("llm_comparison") or raw.get("no_schedule")
+                or raw.get("single_schedule")
+                or raw.get("deployments")
+                != list(canonical_decoy_feedback_deployments("v100"))
+            ):
+                raise ValueError(
+                    "phase_score_only requires one fixed human ctrlfix Decoy control fleet"
+                )
         if "no_schedule" in raw and not isinstance(raw["no_schedule"], bool):
             raise ValueError("no_schedule must be a boolean")
         if raw.get("no_schedule") and not raw.get("llm_comparison"):
@@ -168,6 +195,7 @@ class DeploymentConfig:
             requested_model=raw.get("requested_model"),
             comparison_hardware=raw.get("comparison_hardware"),
             method=raw.get("method"),
+            phase_score_only=raw.get("phase_score_only"),
         )
 
     def vm_count(self) -> int:

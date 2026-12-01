@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import re
 import json
+from datetime import datetime
 from pathlib import Path
+import shutil
+import tempfile
 
 from . import output
 from .config import DeploymentConfig
@@ -44,6 +47,105 @@ from .feedback import (
 
 
 DECOY_CANARY_CONFIG = "decoy-runtime-canary"
+PHASE_SCORE_ONLY_METHODS = ("random", "bayes", "rl")
+
+
+def build_phase_score_only_plan(
+    method: str, source: Path | None = None,
+) -> list[dict]:
+    """Build bounded human ctrlfix score-only control fleets without writing state."""
+    from .phase_score_only import (
+        build_controls_v2_plans,
+        resolve_score_only_source,
+        select_score_only_winners,
+    )
+
+    selected_source = resolve_score_only_source(method, source)
+    winners = select_score_only_winners(selected_source, method)
+    plans_by_method = build_controls_v2_plans(winners)
+    methods = PHASE_SCORE_ONLY_METHODS if method == "all" else (method,)
+    deployments = list(canonical_decoy_feedback_deployments("v100"))
+    tasks = []
+    for selected_method in methods:
+        winner = winners[selected_method]
+        tasks.append({
+            "label": f"decoy-phase-score-only-ctrlfix-v12-5-1-human-{selected_method}",
+            "config_name": f"decoy-phase-score-only-ctrlfix-v12-5-1-human-{selected_method}",
+            "is_baseline": True,
+            "is_controls": True,
+            "purpose": "control",
+            "target": None,
+            "model_preset": "ctrlfix_v12.5.1",
+            "baseline_direction": "human",
+            "behavior_source": selected_source,
+            "score_source": selected_source,
+            "phase_score_only": {
+                "method": selected_method,
+                "seed": winner.seed,
+                "source": str(selected_source),
+            },
+            "translated_plans": plans_by_method[selected_method],
+            "configs_spec": None,
+            "manifest": None,
+            "gpu_tier": "v100",
+            "deployments": deployments,
+            "share_required": any(
+                entry.get("workflow") == "NetworkShareAccess"
+                for document in plans_by_method[selected_method].values()
+                for window in document.get("schedule", [])
+                for entry in window.get("sequence", [])
+            ),
+        })
+    return tasks
+
+
+def _persist_phase_score_only_plans(task: dict, deploy_dir: Path) -> Path:
+    """Persist one confirmed translated plan set without replacing prior bytes."""
+    from .feedback import DECOY_PLAN_FILENAMES, validate_decoy_control_generation
+
+    source = Path(task["score_source"])
+    match = re.match(r"^(\d{8}T\d{6}Z)(?:-|$)", source.name)
+    if match is None:
+        raise ValueError(
+            "score-only source directory must start with a UTC timestamp: "
+            f"{source}"
+        )
+    generation_name = datetime.strptime(
+        match.group(1), "%Y%m%dT%H%M%SZ"
+    ).strftime("%Y-%m-%d_%H%MZ")
+    plan_root = (
+        deploy_dir / task["config_name"] / "phase-score-only-plans" / source.name
+    )
+    destination = plan_root / generation_name
+    documents = task["translated_plans"]
+    expected = set(DECOY_PLAN_FILENAMES)
+    if set(documents) != expected:
+        raise ValueError("score-only translator did not return exactly four canonical SUP plans")
+    rendered = {
+        DECOY_PLAN_FILENAMES[sup]: json.dumps(document, indent=2, sort_keys=True) + "\n"
+        for sup, document in documents.items()
+    }
+    if destination.exists():
+        if not destination.is_dir():
+            raise ValueError(f"score-only plan destination is not a directory: {destination}")
+        existing = {path.name: path.read_text(encoding="utf-8") for path in destination.iterdir()
+                    if path.is_file()}
+        if existing != rendered:
+            raise ValueError(f"score-only plans already exist with different content: {destination}")
+    else:
+        plan_root.mkdir(parents=True, exist_ok=True)
+        staging_root = Path(tempfile.mkdtemp(prefix=".staging-", dir=plan_root))
+        staged = staging_root / generation_name
+        try:
+            staged.mkdir()
+            for filename, content in rendered.items():
+                (staged / filename).write_text(content, encoding="utf-8")
+            validate_decoy_control_generation(staged)
+            staged.rename(destination)
+        finally:
+            shutil.rmtree(staging_root, ignore_errors=True)
+    validate_decoy_control_generation(destination)
+    return destination
 
 
 def build_saved_llm_comparison_plan(
@@ -743,6 +845,17 @@ def show_plan_and_confirm(
         if all(task.get("no_schedule") for task in plan):
             output.info("  Mode: autonomous; no PHASE timing; all six activities available")
         output.info("")
+    if plan and all(task.get("phase_score_only") for task in plan):
+        sup_count = sum(
+            sum(deployment.get("count", 1) for deployment in task["deployments"])
+            for task in plan
+        )
+        sidecars = sum(bool(task.get("share_required")) for task in plan)
+        output.info(
+            f"  Score-only total: {len(plan)} fleets, {sup_count} SUPs "
+            f"+ {sidecars} selected-plan share sidecars = {sup_count + sidecars} VMs"
+        )
+        output.info("")
 
     any_mismatch = False
     for i, task in enumerate(plan, 1):
@@ -780,6 +893,13 @@ def show_plan_and_confirm(
                 if task.get("is_baseline"):
                     output.info(f"      baseline:    {task['baseline_direction']}")
                     output.info(f"      preset:      {task['model_preset']}")
+                    if task.get("phase_score_only"):
+                        score_only = task["phase_score_only"]
+                        output.info("      mode:        PHASE score-only")
+                        output.info(f"      method:      {score_only['method']} (seed {score_only['seed']})")
+                        output.info(f"      producer:    {score_only['source']}")
+                        if task.get("share_required"):
+                            output.info("      sidecar:     one fleet-local v1.small share host")
                     if task.get("single_schedule"):
                         output.info("      mode:        single-schedule")
                         if task.get("share_required"):
@@ -895,6 +1015,12 @@ def execute_plan(
             spinup_source = str(src) if src else None
         try:
             if task.get("is_baseline") and not task.get("is_saved_config"):
+                if task.get("phase_score_only"):
+                    task = dict(task)
+                    task["behavior_source"] = _persist_phase_score_only_plans(
+                        task, deploy_dir
+                    )
+                    spinup_source = str(task["behavior_source"])
                 from .feedback import generate_baseline_config
                 generate_baseline_config(task, deploy_dir)
             # gpu_tier only applies to decoy deploys + feedback tasks. Controls
