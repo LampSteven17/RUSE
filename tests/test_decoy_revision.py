@@ -46,6 +46,47 @@ class RevisionTests(unittest.TestCase):
             with self.assertRaisesRegex(RevisionError, "uncommitted changes"):
                 resolve_ruse_revision(self.root)
 
+    def test_untracked_decoy_paths_do_not_block_head_resolution(self):
+        (self.root / "decoys" / "local_runtime.py").write_text("VALUE = 1\n")
+        probes = self.root / "decoys" / "castle_workflow_probes"
+        probes.mkdir()
+        (probes / "control.py").write_text("VALUE = 1\n")
+        phase_workflow = self.root / "decoys" / "phase_workflow"
+        phase_workflow.mkdir()
+        (phase_workflow / "castle_probe_return.py").write_text("VALUE = 1\n")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RUSE_GIT_REF", None)
+            revision = resolve_ruse_revision(self.root)
+
+        self.assertRegex(revision, r"^[0-9a-f]{40}$")
+
+    def test_tracked_change_at_ignored_decoy_path_is_rejected(self):
+        target = self.root / "decoys" / "phase_workflow" / "castle_probe_return.py"
+        target.parent.mkdir()
+        target.write_text("VALUE = 1\n")
+        subprocess.run(["git", "-C", str(self.root), "add", str(target)], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.root), "commit", "-qm", "track probe return"],
+            check=True,
+        )
+        target.write_text("VALUE = 2\n")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RUSE_GIT_REF", None)
+            with self.assertRaisesRegex(RevisionError, "uncommitted changes"):
+                resolve_ruse_revision(self.root)
+
+    def test_untracked_orchestrator_runtime_path_is_rejected(self):
+        target = self.root / "deployment_engine" / "core" / "local_runtime.py"
+        target.parent.mkdir(parents=True)
+        target.write_text("VALUE = 1\n")
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RUSE_GIT_REF", None)
+            with self.assertRaisesRegex(RevisionError, "uncommitted changes"):
+                resolve_ruse_revision(self.root)
+
     def test_explicit_published_revision_must_be_full_sha(self):
         with patch.dict(os.environ, {"RUSE_GIT_REF": "main"}):
             with self.assertRaisesRegex(RevisionError, "40-character"):

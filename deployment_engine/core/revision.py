@@ -16,6 +16,7 @@ _RUNTIME_PATHS = (
     "deployment_engine/decoy",
     "deployment_engine/playbooks/decoy",
 )
+_NON_DECOY_RUNTIME_PATHS = tuple(path for path in _RUNTIME_PATHS if path != "decoys")
 
 
 class RevisionError(RuntimeError):
@@ -43,7 +44,18 @@ def resolve_ruse_revision(repo_root: Path) -> str:
     if not _SHA_RE.fullmatch(revision):
         raise RevisionError(f"git rev-parse HEAD returned invalid revision: {revision!r}")
 
-    dirty = _git(root, "status", "--porcelain", "--", *_RUNTIME_PATHS).strip()
+    # VMs clone ``revision`` before running INSTALL_SUP.sh, so untracked local
+    # files under decoys/ are not VM install inputs.  Retain every tracked
+    # change there, and every change (including untracked) in the orchestrator
+    # and installer paths.
+    tracked_dirty = _git(
+        root, "status", "--porcelain", "--untracked-files=no", "--", "decoys"
+    ).rstrip("\n")
+    other_dirty = _git(
+        root, "status", "--porcelain", "--untracked-files=normal", "--",
+        *_NON_DECOY_RUNTIME_PATHS,
+    ).rstrip("\n")
+    dirty = "\n".join(value for value in (tracked_dirty, other_dirty) if value)
     if dirty:
         paths = ", ".join(line[3:] for line in dirty.splitlines()[:8])
         raise RevisionError(
