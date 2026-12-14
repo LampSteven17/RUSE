@@ -60,6 +60,10 @@ def build_phase_score_only_plan(
         select_score_only_winners,
     )
 
+    if method == "all" and source is None:
+        return [task for name in PHASE_SCORE_ONLY_METHODS
+                for task in build_phase_score_only_plan(name)]
+
     selected_source = resolve_score_only_source(method, source)
     winners = select_score_only_winners(selected_source, method)
     plans_by_method = build_controls_v2_plans(winners)

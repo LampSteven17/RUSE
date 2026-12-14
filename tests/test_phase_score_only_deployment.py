@@ -21,8 +21,9 @@ class PhaseScoreOnlyDeploymentTests(unittest.TestCase):
         ):
             return build_phase_score_only_plan(method, source)
 
-    def _source(self, root: Path) -> Path:
-        source = root / "20261201T010101Z-all-seed72-fixture"
+    def _source(self, root: Path, *, method: str = "all", seed: int = 72,
+                timestamp: str = "20261201T010101Z") -> Path:
+        source = root / f"{timestamp}-{method}-seed{seed}-fixture"
         source.mkdir()
         resources = json.loads(
             (Path(__file__).parents[1]
@@ -34,7 +35,7 @@ class PhaseScoreOnlyDeploymentTests(unittest.TestCase):
             selected.setdefault(resource["workflow"], resource_id)
         durations = {workflow: 1 for workflow in WORKFLOWS}
         config = {
-            "version": "12.5.1", "seed": 72, "budget": 3023,
+            "version": "12.5.1", "seed": seed, "budget": 3023,
             "nominal_duration_minutes": durations,
             "public_catalog": {resource_id: resources[resource_id]
                                for resource_id in selected.values()},
@@ -54,7 +55,7 @@ class PhaseScoreOnlyDeploymentTests(unittest.TestCase):
                 if method != "bayes" or action["workflow"] != "NetworkShareAccess"
             ]
             result = {
-                "method": method, "seed": 72, "status": "complete", "budget": 3023,
+                "method": method, "seed": seed, "status": "complete", "budget": 3023,
                 "counts": {"score_calls": 3023, "finite_evaluations": 3023},
                 "best_score": 0.5, "nominal_duration_minutes": durations,
                 "best_schedule": {
@@ -64,6 +65,62 @@ class PhaseScoreOnlyDeploymentTests(unittest.TestCase):
             }
             (source / f"{method}.json").write_text(json.dumps(result), encoding="utf-8")
         return source
+
+    def test_unpinned_all_expands_individual_sources_in_method_order(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = {
+                "random": self._source(root, method="random", seed=1114,
+                                        timestamp="20261201T010101Z"),
+                "bayes": self._source(root, method="bayes", seed=1114,
+                                       timestamp="20261201T010102Z"),
+                "rl": self._source(root, method="rl", seed=1115,
+                                   timestamp="20261201T010103Z"),
+            }
+
+            with patch(
+                "deployment_engine.core.phase_score_only.resolve_score_only_source",
+                side_effect=lambda method, source=None: sources[method],
+            ):
+                batch = build_phase_score_only_plan("all")
+                individual = {
+                    method: build_phase_score_only_plan(method)[0]
+                    for method in sources
+                }
+
+            self.assertEqual(
+                [task["phase_score_only"]["method"] for task in batch],
+                ["random", "bayes", "rl"],
+            )
+            self.assertEqual(
+                [task["phase_score_only"]["seed"] for task in batch],
+                [1114, 1114, 1115],
+            )
+            for task in batch:
+                method = task["phase_score_only"]["method"]
+                self.assertEqual(task["behavior_source"], sources[method])
+                self.assertEqual(task["translated_plans"], individual[method]["translated_plans"])
+
+    def test_unpinned_all_does_not_fall_back_to_older_combined_source(self):
+        from deployment_engine.core.phase_score_only import PhaseScoreOnlyError
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._source(root, seed=1114, timestamp="20261201T010101Z")
+            newest = self._source(root, method="rl", seed=1115,
+                                  timestamp="20261201T010103Z")
+            result = json.loads((newest / "rl.json").read_text(encoding="utf-8"))
+            result["status"] = "running"
+            (newest / "rl.json").write_text(json.dumps(result), encoding="utf-8")
+
+            from deployment_engine.core.phase_score_only import resolve_score_only_source
+            with patch(
+                "deployment_engine.core.phase_score_only.resolve_score_only_source",
+                side_effect=lambda method, source=None: resolve_score_only_source(
+                    method, source, root=root
+                ),
+            ), self.assertRaisesRegex(PhaseScoreOnlyError, "rl: status='running'"):
+                build_phase_score_only_plan("all")
 
     def test_all_preview_is_write_free_and_confirmed_execution_pins_native_plans(self):
         with tempfile.TemporaryDirectory() as temporary:
